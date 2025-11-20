@@ -1,0 +1,5 @@
+# Minimal requirements (install PyTorch separately as described in README)
+ultralytics
+opencv-python-headless
+Pillow
+numpy

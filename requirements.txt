@@ -1,0 +1,12 @@
+torch
+torchvision
+ultralytics
+open-clip-torch
+faiss-cpu
+albumentations
+opencv-python-headless
+Pillow
+numpy
+tqdm
+fastapi
+uvicorn

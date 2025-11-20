@@ -1,0 +1,83 @@
+# PokemonFullCardAI - Useful Commands
+
+# 1) Extract card crops from images using the trained YOLO model
+# (script: `cards_detector/extract_cards.py`). Use CPU or CUDA if available.
+# Single image (CPU):
+python .\cards_detector\extract_cards.py --model .\runs\segment\card_seg_exp3\weights\best.pt --source .\inputtest\1.png --outdir .\pipeline\crops --device cpu
+
+# Folder of images (CPU):
+python .\cards_detector\extract_cards.py --model .\runs\segment\card_seg_exp3\weights\best.pt --source .\card_images_jpg --outdir .\pipeline\crops --device cpu
+
+# Use GPU (if you have CUDA-enabled PyTorch installed):
+python .\cards_detector\extract_cards.py --model .\runs\segment\card_seg_exp3\weights\best.pt --source .\inputtest\ --outdir .\pipeline\crops --device cuda --imgsz 1024 --conf 0.25
+
+# Tips:
+# - Reduce --imgsz / --batch size or use --device cpu when debugging on a CPU-only machine.
+# - Output crops are saved to `--outdir` and JSON with quad coords is saved next to each crop.
+
+
+# 2) Re-index reference images with a stronger OpenCLIP model + FAISS HNSW
+# (script: `scripts/reindex_openclip.py`). Use CPU or GPU. On CPU use smaller batch_size.
+python .\scripts\reindex_openclip.py --images .\card_images_jpg --out_index .\data\index_vitl14.faiss --out_ids .\data\ids_vitl14.npy --model ViT-L-14 --pretrained laion2b_s32b_b82k --batch_size 64 --device cpu --hnsw_m 64 --ef_construction 200 --ef_search 400
+
+# If using GPU (after installing CUDA-enabled PyTorch):
+python .\scripts\reindex_openclip.py --images .\card_images_jpg --out_index .\data\index_vitl14.faiss --out_ids .\data\ids_vitl14.npy --model ViT-L-14 --pretrained laion2b_s32b_b82k --batch_size 128 --device cuda --hnsw_m 64 --ef_construction 200 --ef_search 400
+
+# Notes:
+# - On CPU lower --batch_size (e.g., 4-16) to avoid OOM and slow but workable processing.
+# - Try different `--pretrained` tags if your open-clip install has different weights.
+
+
+# 3) Query a single crop image using the FAISS index (script: `query_with_faiss.py`)
+# Returns top-K closest matches (info is read from the saved ids `.npy`).
+python .\query_with_faiss.py --image .\pipeline\crops\some_crop.jpg --index .\data\index_vitl14.faiss --ids .\data\ids_vitl14.npy --model ViT-L-14 --pretrained laion2b_s32b_b82k --device cpu --k 5 --normalize --ef_search 400
+
+# If you built index with ViT-B-32, query with the same model:
+python .\query_with_faiss.py --image .\pipeline\crops\some_crop.jpg --index .\data\index_vitb32.faiss --ids .\data\ids_vitb32.npy --model ViT-B-32 --pretrained laion2b_s34b_b79k --device cpu --k 5 --normalize --ef_search 200
+
+# Use --device cuda if you have GPU-enabled PyTorch. Use the same --pretrained tag you used when indexing.
+
+
+# 4) Quick inspect ids saved by the indexer (to confirm ground-truth paths / path style)
+python - <<'PY'
+import numpy as np
+ids = np.load('data/ids_vitl14.npy', allow_pickle=True)
+print('Total ids:', len(ids))
+print(ids[:20])
+PY
+
+# 5) Evaluate retrieval over a CSV of queries (if you have an evaluator script)
+# Prepare `test_queries.csv` with lines: query_path,ground_truth_path (no header).
+# Example run (if evaluator script exists):
+python .\scripts\evaluate_retrieval.py --test_csv .\test_queries.csv --index .\data\index_vitl14.faiss --ids .\data\ids_vitl14.npy --model ViT-L-14 --pretrained laion2b_s32b_b82k --device cpu --k 10 --normalize --ef_search 400 --out_results eval_results.csv
+
+
+# 6) Install / verify dependencies
+# Install deps from repo:
+python -m pip install -r requirements.txt
+
+# If you want CUDA PyTorch (example for CUDA 11.8 Windows):
+python -m pip install --upgrade pip
+python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+
+# Quick check for PyTorch CUDA support:
+python -c "import torch; print('torch', torch.__version__, 'cuda_available', torch.cuda.is_available(), 'cuda_version', torch.version.cuda)"
+
+
+# 7) Common tuning tips and parameter reminders
+# - When index used L2-normalized vectors (my reindex script does), always query with --normalize.
+# - HNSW: tune --hnsw_m (32-128) and --ef_search (200-1000) to trade recall <-> latency.
+# - If disk & memory constrained, consider IVF+PQ for very large corpora (I can add a script option for that).
+# - For final ranking, consider re-ranking the FAISS top-K with higher-resolution embeddings or a small cross-encoder.
+
+
+# 8) Troubleshooting
+# - If open-clip complains about a pretrained tag, run the reindex script with --pretrained omitted so it tries fallbacks, or pick a known tag from your open-clip install.
+# - If you requested --device cuda but get "Torch not compiled with CUDA enabled", install the correct CUDA-enabled torch wheel matching your driver.
+# - If queries behave poorly for non-English cards and you *must* stay image-only, try masking text regions before embedding or increasing model capacity (ViT-L-14 or larger).
+
+# End of commands.txt
+
+
+python .\query_with_faiss.py --image .\pipeline\crops\img_4054_card_000.jpg --index .\data\index_vitl14.faiss --ids .\data\ids_vitl14.npy --model ViT-L-14 --pretrained laion2b_s32b_b82k --device cuda --k 5 --normalize --ef_search 400
+python .\cards_detector\extract_cards.py --model .\cards_detector\best.pt --source .\inputtest\ --outdir .\pipeline\crops --device cuda --imgsz 1024 --conf 0.9

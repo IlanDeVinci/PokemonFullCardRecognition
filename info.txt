@@ -1,0 +1,240 @@
+
+# 2) Versions recommandées (à date — novembre 2025)
+
+Utilise les versions **stables/les plus récentes** compatibles avec ton matériel. (Je donne les paquets et commandes d’installation rapides.)
+
+* **PyTorch** : dernière stable 2.x (vérifie la commande recommandée sur pytorch.org ; en nov. 2025 les builds 2.x sont la norme). Exemple d’installation (CUDA 12.6) :
+
+  ```bash
+  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+  ```
+
+  Vérifie la version après installation : `python -c "import torch; print(torch.__version__)"`. ([PyTorch][5])
+
+* **Ultralytics YOLO (YOLOv8/YOLO11 selon ton choix)** : installer ultralytics (contient YOLOv8+):
+
+  ```bash
+  pip install ultralytics
+  ```
+
+  Utilise `yolov8n-seg`/`yolov8s-seg` pour prototypage, `yolov8m-seg` pour meilleure précision, ou `yolov8l/11` pour production si GPU puissant. ([docs.ultralytics.com][2])
+
+* **OpenCLIP / open_clip** (si tu veux CLIP embeddings) : installer `open-clip-torch` (version 2.x/3.x selon publish) :
+
+  ```bash
+  pip install open-clip-torch
+  ```
+
+  Utilise un backbone ViT-B/32 ou ViT-L/14 selon compromis speed/accuracy. ([GitHub][3])
+
+* **FAISS** (indexation) :
+
+  * CPU-only : `pip install faiss-cpu`
+  * GPU : installe `faiss-gpu` via conda / instructions sur le repo. ([GitHub][4])
+
+* **Albumentations** et utilitaires :
+
+  ```bash
+  pip install albumentations opencv-python-headless
+  ```
+
+---
+
+# 3) Plan précis, étape par étape (prêt à copier dans un README)
+
+## A. Préparation & règles générales
+
+1. Environnement Python 3.10+ (compatible PyTorch 2.x).
+2. Installer dépendances (ex. dans `requirements.txt`) :
+
+   ```
+   torch torchvision
+   ultralytics
+   open-clip-torch
+   faiss-cpu   # ou faiss-gpu si GPU + conda install
+   albumentations
+   opencv-python-headless
+   pillow
+   numpy
+   tqdm
+   ```
+3. Contrôle de versions et GPU : `python -c "import torch; print(torch.__version__, torch.cuda.is_available())"`
+
+---
+
+## B. Module 1 — Génération / Nettoyage du dataset de référence (20k)
+
+1. **Nettoyage** : vérifier résolution/orientation, supprimer corrompus, renommer `card_<id>.jpg`.
+2. **Backup metadata** : CSV `id, name, path, set, language, edition` (utile pour reranking).
+3. **Option augmentation (pour fine-tuning)** : générer N variations par carte (recommandé 20–50 par carte si fine-tuning). Utilise Albumentations (brightness, perspective, occlusion, blur, glare synthétique).
+4. **Sauvegarder** : organiser `dataset/refs/{id}.jpg` et `dataset/aug/{id}/{aug_0001.jpg}`.
+
+---
+
+## C. Module 2 — Détection & segmentation (multi-cartes — export masks)
+
+**Objectif** : détecter toutes les cartes dans une photo et produire masks/boxes.
+
+1. **Dataset détection** : créer images multi-cartes (réelles + synthétiques). Annoter (COCO instance seg recommandé) — outils : CVAT / Roboflow.
+2. **Train YOLOv8-seg** :
+
+   ```bash
+   # example
+   yolo detect train data=data.yaml model=yolov8m-seg.pt imgsz=1024 epochs=80 batch=16
+   ```
+
+   * imgsz 1024 pour meilleure précision sur détails, ou 640/800 si GPU limité.
+3. **Eval & itération** : AP@0.5, AP masks → corriger annotations manquantes / cas limites (occlusions/manches/reflets).
+4. **Export poids** : `best.pt`.
+
+---
+
+## D. Module 3 — Extraction perspective-corrected → 625×800
+
+**Objectif** : pour chaque instance détectée, obtenir image redressée exactement **625×800 px**.
+
+1. **Inference** YOLOv8→ récupérer `mask` (ou box si pas de mask).
+2. **Contour → approxPolyDP / minAreaRect** pour obtenir 4 coins.
+3. **Order points → cv2.getPerspectiveTransform → warpPerspective**
+
+   ```python
+   dst = np.array([[0,0],[624,0],[624,799],[0,799]], dtype=np.float32)
+   M = cv2.getPerspectiveTransform(src_pts, dst)
+   warp = cv2.warpPerspective(img, M, (625,800))
+   ```
+4. **Post-traitement** : optional unsharp, color balance, enlever bords.
+5. **Sauvegarder** crops dans `pipeline/crops/{image_id}/{crop_id}.jpg` (tous en 625×800).
+
+---
+
+## E. Module 4 — Reconnaissance (recomm. : Metric learning + FAISS)
+
+**Option 1 (rapide et souvent suffisant)** : *CLIP embeddings + FAISS* (peu/no fine-tuning)
+
+* calculer embeddings pour les 20k images de référence via OpenCLIP (ViT-B/32 ou ViT-L/14 selon GPU). L2-normaliser. Indexer avec FAISS (IndexHNSWFlat ou IndexFlatL2 si 20k seulement).
+* inférence : embedding(query) → index.search(k=5) → retour id(s).
+
+**Option 2 (meilleure précision, plus de travail)** : *Fine-tune backbone (EfficientNet/ResNet/ViT) en metric-learning (Supervised Contrastive / ProxyNCA / ArcFace / Triplet semi-hard)*.
+
+* Générer augmentations (20–50 per carte) si tu choisis fine-tune.
+* Entraîner avec mixed precision (AMP) et `torch.compile` pour accélérer.
+* Embedding dim = 512 ; L2-normaliser embeddings ; indexer avec FAISS.
+
+**Exemple build index FAISS** :
+
+```python
+import faiss, numpy as np
+d = 512
+index = faiss.IndexHNSWFlat(d, 32)
+index.hnsw.efConstruction = 200
+index.add(np.vstack(all_embeddings).astype('float32'))
+```
+
+---
+
+## F. Module 5 — Pipeline end-to-end & API
+
+1. `full_pipeline.py` :
+
+   * reçoit photo
+   * detect → extract crops (625×800)
+   * preprocess identique (resize/normalize) → embedding
+   * search FAISS → results + score
+   * renvoyer JSON `{card_id, name, score, bbox}`
+2. Déploiement : exporter modèle PyTorch en ONNX si tu veux inference ultra rapide sur CPU/edge ; sinon TorchServe / FastAPI + GPU.
+3. Logs & monitoring : stocker exemples mal identifiés pour améliorer dataset (active learning).
+
+---
+
+# 4) Paramètres & hyperparamètres conseillés (point de départ)
+
+* YOLOv8-seg : `imgsz=1024`, `epochs=80–120`, `batch=8–16` (GPU dépendant).
+* Backbone recognizer : `EfficientNetV2-B0/B3` (budget GPU modéré) ou `ResNet50` ; embedding 512.
+* Metric learning : `SupervisedContrastive` (stabilité) ou `ArcFace`/`ProxyNCA` pour grande nombre de classes ; batch size large (si possible).
+* Learning rate : AdamW 1e-4 → scheduler CosineAnnealingLR / OneCycle.
+* Mixed precision (AMP) activé.
+* FAISS : `IndexHNSWFlat` (default efSearch ~ 64; efConstruction ~ 200) ; pour 20k FlatL2 est aussi OK.
+
+---
+
+# 5) Évaluation & métriques à suivre
+
+* **Détection** : mAP@0.5 (box), AP masks.
+* **Extraction** : IoU des coins projetés vs ground-truth (si disponible).
+* **Reconnaissance** : Recall@1, Recall@5, mAP retrieval.
+* **Latence** : ms par image (detection + extract + embed + search).
+* **Taille index / RAM**.
+
+---
+
+# 6) Checklist de livraison minimale (MVP)
+
+1. Script de génération synthétique multi-cartes + annotations automatiques.
+2. 500–1000 images annotées pour détection (synthétiques + réelles).
+3. Entraîner YOLOv8-seg → `best.pt`.
+4. Script extraction → crops 625×800 (validé sur 50 images réelles).
+5. Pipeline rapide CLIP+FAISS (no fine-tune) : test recall@1 sur 100 queries réelles.
+6. Si besoin d’amélioration : fine-tune metric-learning avec augmentations massives.
+
+---
+
+# 7) Commandes & snippets utiles (copier-coller)
+
+**Installer deps (exemple)**:
+
+```bash
+python -m venv venv; source venv/bin/activate
+pip install --upgrade pip
+pip install torch torchvision  # via instructions sur pytorch.org pour CUDA adapté
+pip install ultralytics open-clip-torch faiss-cpu albumentations opencv-python-headless
+```
+
+**Entrainer YOLOv8-seg**:
+
+```bash
+yolo detect train data=data.yaml model=yolov8m-seg.pt imgsz=1024 epochs=80 batch=8
+```
+
+**Calculer embeddings OpenCLIP (extrait)**:
+
+```python
+import open_clip
+import torch
+model, _, preprocess = open_clip.create_model_and_transforms("ViT-B/32", pretrained="laion2b_s34b_b79k")
+model.eval().to('cuda')
+img = preprocess(Image.open(path).convert('RGB')).unsqueeze(0).to('cuda')
+with torch.no_grad():
+    emb = model.encode_image(img)
+emb = emb.cpu().numpy()
+emb = emb / np.linalg.norm(emb)
+```
+
+**Index FAISS (extrait)**:
+
+```python
+import faiss, numpy as np
+embs = np.vstack(list_of_embs).astype('float32')
+d = embs.shape[1]
+index = faiss.IndexHNSWFlat(d, 32)
+index.add(embs)
+```
+
+---
+
+# 8) Prochaines actions — ce que je peux te fournir maintenant
+
+Je peux **immédiatement** (copier-coller) te fournir, selon ce que tu veux en premier :
+
+* ✅ **Script CLIP + FAISS** complet (indexation des 20k + recherche)
+* ✅ **Script génération synthétique multi-cartes** (coller 1..N cartes, export masks + COCO)
+* ✅ **Pipeline extraction → warp → 625×800** (prêt à l’emploi)
+* ✅ **Notebook d’entraînement YOLOv8-seg** (data.yaml + commandes)
+* ✅ **Training script metric-learning (PyTorch)** (EfficientNet backbone + SupervisedContrastive)
+
+Dis-moi lequel tu veux **tout de suite** (ou si tu veux les 4 je les fournis dans l’ordre : CLIP+FAISS → extraction → YOLO dataset gen → training scripts). Je vais te donner les scripts complets prêts à copier-coller.
+
+[1]: https://arxiv.org/html/2508.04035v1?utm_source=chatgpt.com "A Comparative Survey of PyTorch vs TensorFlow for Deep ..."
+[2]: https://docs.ultralytics.com/models/yolov8/?utm_source=chatgpt.com "Explore Ultralytics YOLOv8"
+[3]: https://github.com/mlfoundations/open_clip?utm_source=chatgpt.com "mlfoundations/open_clip: An open source implementation ..."
+[4]: https://github.com/facebookresearch/faiss/releases?utm_source=chatgpt.com "Releases · facebookresearch/faiss"
+[5]: https://pytorch.org/?utm_source=chatgpt.com "PyTorch"

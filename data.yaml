@@ -1,0 +1,6 @@
+path: .
+train: dataset_synth/images
+val: dataset_synth/images
+nc: 1
+names:
+  0: card
